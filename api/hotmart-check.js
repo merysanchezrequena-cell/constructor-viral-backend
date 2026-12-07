@@ -1,21 +1,19 @@
-// api/hotmart-check.js
+// api/image.js
 // ════════════════════════════════════════════════════════════
-// Control de acceso vía compra en Hotmart
+// Backend proxy para generación de imágenes — OpenAI GPT Image
 // Constructor de Productos Digitales Virales
 // ════════════════════════════════════════════════════════════
 //
-// Comprueba si un email tiene una compra APROBADA del producto
-// configurado en Hotmart. Solo si la tiene, se permite el acceso
-// al Constructor Viral.
+// Este endpoint recibe un prompt de texto y devuelve una imagen
+// generada, sin exponer tu clave de OpenAI en el navegador.
 //
-// VARIABLES DE ENTORNO NECESARIAS EN VERCEL:
-// - HOTMART_CLIENT_ID
-// - HOTMART_CLIENT_SECRET
-// - HOTMART_BASIC
-//
-// ID DE PRODUCTO: configurado abajo en HOTMART_PRODUCT_ID
-
-const HOTMART_PRODUCT_ID = '7399028';
+// CONFIGURACIÓN EN VERCEL:
+// 1. Sube este archivo a la carpeta /api de tu mismo proyecto
+//    (junto a claude.js)
+// 2. En Vercel: Settings → Environment Variables
+//    Añade: OPENAI_API_KEY = sk-tu-clave-de-openai-aqui
+// 3. Redeploy el proyecto
+// 4. Tu endpoint quedará en: https://tu-proyecto.vercel.app/api/image
 
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -30,81 +28,55 @@ export default async function handler(req, res) {
     return res.status(405).json({ error: 'Método no permitido. Usa POST.' });
   }
 
-  const clientId = process.env.HOTMART_CLIENT_ID;
-  const clientSecret = process.env.HOTMART_CLIENT_SECRET;
-  const basic = process.env.HOTMART_BASIC;
-
-  if (!clientId || !clientSecret || !basic) {
+  const apiKey = process.env.OPENAI_API_KEY;
+  if (!apiKey) {
     return res.status(500).json({
-      error: 'Credenciales de Hotmart no configuradas en Vercel.'
+      error: 'OPENAI_API_KEY no configurada en las variables de entorno de Vercel.'
     });
   }
 
   try {
-    const { email } = req.body;
-    if (!email || !email.includes('@')) {
-      return res.status(400).json({ error: 'Email inválido o no proporcionado.' });
-    }
-    const normalizedEmail = email.trim().toLowerCase();
+    const { prompt, size } = req.body;
 
-    // Paso 1: obtener access token de Hotmart (OAuth2 client_credentials)
-    // Nota: el campo HOTMART_BASIC ya incluye el prefijo "Basic " tal como
-    // lo genera Hotmart (ej. "Basic dXNlcjpwYXNz..."), no hay que añadirlo de nuevo
-    const tokenRes = await fetch(
-      `https://api-sec-vlc.hotmart.com/security/oauth/token?grant_type=client_credentials&client_id=${encodeURIComponent(clientId)}&client_secret=${encodeURIComponent(clientSecret)}`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'Authorization': basic.startsWith('Basic ') ? basic : `Basic ${basic}`,
-        },
-      }
-    );
-
-    if (!tokenRes.ok) {
-      const errBody = await tokenRes.json().catch(() => ({}));
-      return res.status(502).json({ error: 'Error al autenticar con Hotmart: ' + (errBody.error_description || tokenRes.status) });
+    if (!prompt) {
+      return res.status(400).json({ error: 'Falta el parámetro "prompt".' });
     }
 
-    const tokenData = await tokenRes.json();
-    const accessToken = tokenData.access_token;
-
-    if (!accessToken) {
-      return res.status(502).json({ error: 'Hotmart no devolvió un token de acceso válido.' });
-    }
-
-    // Paso 2: consultar historial de ventas
-    // Obtenemos todas las ventas y filtramos localmente por email y producto
-    const salesUrl = `https://developers.hotmart.com/payments/api/v1/sales/history`;
-
-    const salesRes = await fetch(salesUrl, {
-      method: 'GET',
+    const openaiRes = await fetch('https://api.openai.com/v1/images/generations', {
+      method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': `Bearer ${accessToken}`,
+        'Authorization': `Bearer ${apiKey}`,
       },
+      body: JSON.stringify({
+        model: 'dall-e-3',
+        prompt,
+        size: size || '1024x1792', // formato retrato (dall-e-3 no soporta 1024x1536; 1024x1792 es el más alto disponible)
+        quality: 'standard',
+        n: 1,
+        response_format: 'b64_json',
+      }),
     });
 
-    if (!salesRes.ok) {
-      const errBody = await salesRes.json().catch(() => ({}));
-      console.error('Hotmart sales error:', salesRes.status, JSON.stringify(errBody));
-      return res.status(502).json({ error: 'Error al consultar ventas en Hotmart: ' + (errBody.message || errBody.error || salesRes.status) });
+    if (!openaiRes.ok) {
+      const errBody = await openaiRes.json().catch(() => ({}));
+      return res.status(openaiRes.status).json({
+        error: errBody.error?.message || `Error de la API de OpenAI (${openaiRes.status})`
+      });
     }
 
-    const salesData = await salesRes.json();
-    const items = Array.isArray(salesData.items) ? salesData.items : [];
+    const data = await openaiRes.json();
+    // OpenAI devuelve la imagen en base64 dentro de data.data[0].b64_json
+    const b64 = data.data?.[0]?.b64_json;
 
-    // Filtramos localmente: email del comprador Y producto correcto
-    const hasPurchase = items.some(item => {
-      const buyerEmail = String(item.buyer?.email || '').toLowerCase();
-      const productId = String(item.product?.id || '');
-      return buyerEmail === normalizedEmail && productId === HOTMART_PRODUCT_ID;
-    });
+    if (!b64) {
+      return res.status(500).json({ error: 'La API de OpenAI no devolvió una imagen válida.' });
+    }
 
-    return res.status(200).json({ allowed: hasPurchase });
+    return res.status(200).json({ image: `data:image/png;base64,${b64}` });
 
   } catch (error) {
-    console.error('Error comprobando acceso Hotmart:', error);
+    console.error('Error en el proxy de imágenes:', error);
     return res.status(500).json({ error: error.message || 'Error interno del servidor.' });
   }
 }
